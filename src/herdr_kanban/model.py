@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import Any
+from typing import Any, TypeVar
 
 META_PREFIX = "<!-- herdr-kanban:v1 "
 META_SUFFIX = " -->"
@@ -26,6 +27,38 @@ def parse_ticket_ref(raw: str) -> tuple[str | None, int]:
     if num < 1:
         raise ValueError(f"ticket number must be >= 1, got {num}")
     return repo_sel, num
+
+
+# A dependency edge as written on a ticket: a bare number for a ticket of the same repository,
+# `"<repo>#<number>"` for one of another repository.
+DepRef = int | str
+# A ticket's identity across the repositories of a board: `(owner, repo, number)`, lower case.
+TicketKey = tuple[str, str, int]
+
+
+def format_dep_ref(ref: DepRef) -> str:
+    return ref if isinstance(ref, str) else f"#{ref}"
+
+
+def sort_dep_refs(refs: Iterable[DepRef]) -> list[DepRef]:
+    """Unique refs: same-repository numbers first, then qualified refs by repository and number."""
+
+    def key(ref: DepRef) -> tuple[str, int]:
+        if isinstance(ref, int):
+            return ("", ref)
+        repo, _, num = ref.rpartition("#")
+        return (repo.lower(), int(num))
+
+    return sorted(set(refs), key=key)
+
+
+def _load_dep_refs(raw: dict[str, Any], name: str) -> list[DepRef]:
+    refs: list[DepRef] = [int(x) for x in (raw.get(name) or []) if int(x) >= 1]
+    refs.extend(str(x) for x in (raw.get(f"{name}_ext") or []) if parse_ticket_ref(str(x))[0])
+    return sort_dep_refs(refs)
+
+
+_Node = TypeVar("_Node", int, TicketKey)
 
 
 class Column(StrEnum):
@@ -231,8 +264,8 @@ class DepositMeta:
     target_repo: str = ""
     file_line: str = ""
     commit_sha: str = ""
-    depends_on: list[int] = field(default_factory=list)
-    blocks: list[int] = field(default_factory=list)
+    depends_on: list[DepRef] = field(default_factory=list)
+    blocks: list[DepRef] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -248,10 +281,15 @@ class DepositMeta:
             data["parent_repo"] = self.parent_repo
         if self.target_repo:
             data["target_repo"] = self.target_repo
-        if self.depends_on:
-            data["depends_on"] = sorted({int(x) for x in self.depends_on if int(x) >= 1})
-        if self.blocks:
-            data["blocks"] = sorted({int(x) for x in self.blocks if int(x) >= 1})
+        # Qualified refs go under their own keys, so that older versions still read the numbers.
+        for name, refs in (("depends_on", self.depends_on), ("blocks", self.blocks)):
+            ordered = sort_dep_refs(refs)
+            numbers = [r for r in ordered if isinstance(r, int) and r >= 1]
+            qualified = [r for r in ordered if isinstance(r, str)]
+            if numbers:
+                data[name] = numbers
+            if qualified:
+                data[f"{name}_ext"] = qualified
         return data
 
     @classmethod
@@ -264,8 +302,8 @@ class DepositMeta:
             target_repo=str(raw.get("target_repo") or ""),
             file_line=str(raw.get("file_line") or ""),
             commit_sha=str(raw.get("commit_sha") or ""),
-            depends_on=[int(x) for x in (raw.get("depends_on") or []) if int(x) >= 1],
-            blocks=[int(x) for x in (raw.get("blocks") or []) if int(x) >= 1],
+            depends_on=_load_dep_refs(raw, "depends_on"),
+            blocks=_load_dep_refs(raw, "blocks"),
         )
 
 
@@ -349,10 +387,10 @@ def render_deposit_body(body: str, deposit: DepositMeta) -> str:
         )
         context_lines.append(f"- Discovered while working on: {ref}")
     if deposit.depends_on:
-        deps_str = ", ".join(f"#{n}" for n in sorted(set(deposit.depends_on)))
+        deps_str = ", ".join(format_dep_ref(r) for r in sort_dep_refs(deposit.depends_on))
         context_lines.append(f"- Depends on: {deps_str}")
     if deposit.blocks:
-        blocks_str = ", ".join(f"#{n}" for n in sorted(set(deposit.blocks)))
+        blocks_str = ", ".join(format_dep_ref(r) for r in sort_dep_refs(deposit.blocks))
         context_lines.append(f"- Blocks: {blocks_str}")
     if deposit.file_line:
         context_lines.append(f"- Location: `{deposit.file_line}`")
@@ -617,9 +655,9 @@ class Ticket:
     milestone: str = ""
     target_repo: str = ""
     release_builds: dict[str, str] = field(default_factory=dict)
-    depends_on: list[int] = field(default_factory=list)
-    blocks: list[int] = field(default_factory=list)
-    unmet_deps: list[int] = field(default_factory=list)
+    depends_on: list[DepRef] = field(default_factory=list)
+    blocks: list[DepRef] = field(default_factory=list)
+    unmet_deps: list[DepRef] = field(default_factory=list)
     wave: int = 0
     column: Column = Column.TRIAGE
     status_name: str = ""
@@ -729,36 +767,32 @@ _BLOCKS_LINE_RE = re.compile(
     r"^\s*(?:[-*]\s*)?blocks\s*:\s*(.+)$",
     re.IGNORECASE | re.MULTILINE,
 )
-_ISSUE_TOKEN_RE = re.compile(r"(?:[A-Za-z0-9_.-]+)?#(\d+)\b")
+_ISSUE_TOKEN_RE = re.compile(r"([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)?#(\d+)\b")
 
 
 def parse_body_dependencies(
     body: str | None,
     deposit: DepositMeta | None = None,
-) -> tuple[list[int], list[int]]:
-    """Extract `(depends_on, blocks)` issue numbers from DepositMeta and Markdown body lines."""
-    deps: set[int] = set(deposit.depends_on) if deposit else set()
-    blocks: set[int] = set(deposit.blocks) if deposit else set()
+) -> tuple[list[DepRef], list[DepRef]]:
+    """Extract `(depends_on, blocks)` ticket refs from DepositMeta and Markdown body lines."""
+    deps: set[DepRef] = set(deposit.depends_on) if deposit else set()
+    blocks: set[DepRef] = set(deposit.blocks) if deposit else set()
     clean = strip_meta(body)
-    for match in _DEPENDS_LINE_RE.finditer(clean):
-        for tok in _ISSUE_TOKEN_RE.finditer(match.group(1)):
-            num = int(tok.group(1))
-            if num >= 1:
-                deps.add(num)
-    for match in _BLOCKS_LINE_RE.finditer(clean):
-        for tok in _ISSUE_TOKEN_RE.finditer(match.group(1)):
-            num = int(tok.group(1))
-            if num >= 1:
-                blocks.add(num)
-    return sorted(deps), sorted(blocks)
+    for pattern, found in ((_DEPENDS_LINE_RE, deps), (_BLOCKS_LINE_RE, blocks)):
+        for match in pattern.finditer(clean):
+            for tok in _ISSUE_TOKEN_RE.finditer(match.group(1)):
+                num = int(tok.group(2))
+                if num >= 1:
+                    found.add(f"{tok.group(1)}#{num}" if tok.group(1) else num)
+    return sort_dep_refs(deps), sort_dep_refs(blocks)
 
 
-def detect_dependency_cycle(edges: dict[int, set[int]]) -> list[int] | None:
+def detect_dependency_cycle(edges: dict[_Node, set[_Node]]) -> list[_Node] | None:
     """Return a cycle path `[a, b, ..., a]` if `edges` (`node -> depends_on_set`) has a cycle."""
-    state_map: dict[int, int] = {}  # 0=unvisited, 1=visiting, 2=done
-    stack: list[int] = []
+    state_map: dict[_Node, int] = {}  # 0=unvisited, 1=visiting, 2=done
+    stack: list[_Node] = []
 
-    def dfs(node: int) -> list[int] | None:
+    def dfs(node: _Node) -> list[_Node] | None:
         state_map[node] = 1
         stack.append(node)
         for nxt in sorted(edges.get(node, set())):
@@ -782,58 +816,115 @@ def detect_dependency_cycle(edges: dict[int, set[int]]) -> list[int] | None:
     return None
 
 
+def ticket_key(ticket: Ticket, number: int | None = None) -> TicketKey:
+    """The identity of `ticket`, or of issue `number` in its repository."""
+    owner, repo = ticket.repo_key()
+    return (owner, repo, ticket.number if number is None else number)
+
+
+def _is_in_repo(ticket: Ticket, selector: str) -> bool:
+    owner, repo = ticket.repo_key()
+    return selector.lower() in {ticket.repo_alias.lower(), repo, f"{owner}/{repo}"} - {""}
+
+
+def resolve_dep_ref(
+    ref: DepRef,
+    source: Ticket,
+    by_number: dict[int, list[Ticket]],
+) -> TicketKey:
+    """Which ticket `ref`, written on `source`, means.
+
+    A bare number is a ticket of the source's repository. Tickets deposited by earlier versions
+    wrote bare numbers for other repositories too, so a number the source's repository doesn't
+    have on the board means the only ticket on the board with that number, if there is just one.
+    """
+    if isinstance(ref, int):
+        candidates = by_number.get(ref, [])
+        own = ticket_key(source, ref)
+        if len(candidates) == 1 and all(ticket_key(c) != own for c in candidates):
+            return ticket_key(candidates[0])
+        return own
+    selector, number = parse_ticket_ref(ref)
+    assert selector is not None
+    if _is_in_repo(source, selector):
+        return ticket_key(source, number)
+    for candidate in by_number.get(number, []):
+        if _is_in_repo(candidate, selector):
+            return ticket_key(candidate)
+    return ("?", selector.lower(), number)  # not on the board: stays unmet
+
+
+def dependency_edges(tickets: list[Ticket]) -> dict[TicketKey, set[TicketKey]]:
+    """`ticket -> what it depends on`, from every ticket's `depends_on` and `blocks`."""
+    by_number: dict[int, list[Ticket]] = {}
+    for t in tickets:
+        by_number.setdefault(t.number, []).append(t)
+
+    edges: dict[TicketKey, set[TicketKey]] = {ticket_key(t): set() for t in tickets}
+    for t in tickets:
+        key = ticket_key(t)
+        deps, blocks = parse_body_dependencies(t.body, t.deposit)
+        for ref in deps:
+            dep = resolve_dep_ref(ref, t, by_number)
+            if dep != key:
+                edges[key].add(dep)
+        # If A blocks B, then B depends on A.
+        for ref in blocks:
+            blocked = resolve_dep_ref(ref, t, by_number)
+            if blocked != key:
+                edges.setdefault(blocked, set()).add(key)
+    return edges
+
+
 def populate_dependency_waves(tickets: list[Ticket]) -> None:
     """Synchronize bidirectional `depends_on` / `blocks`, compute `unmet_deps`, and topological `wave`."""
-    by_num: dict[int, Ticket] = {t.number: t for t in tickets}
-    deps_map: dict[int, set[int]] = {}
-    blocks_map: dict[int, set[int]] = {}
+    by_key: dict[TicketKey, Ticket] = {ticket_key(t): t for t in tickets}
+    deps_map = dependency_edges(tickets)
+    blocks_map: dict[TicketKey, set[TicketKey]] = {}
+    for key, deps in deps_map.items():
+        for dep in deps:
+            blocks_map.setdefault(dep, set()).add(key)
 
-    for t in tickets:
-        parsed_deps, parsed_blocks = parse_body_dependencies(t.body, t.deposit)
-        deps_map.setdefault(t.number, set()).update(d for d in parsed_deps if d != t.number)
-        blocks_map.setdefault(t.number, set()).update(b for b in parsed_blocks if b != t.number)
-
-    # Synchronize bidirectional edges: if A blocks B, then B depends_on A; if B depends_on A, A blocks B.
-    for num, b_set in list(blocks_map.items()):
-        for blocked_num in b_set:
-            if blocked_num != num:
-                deps_map.setdefault(blocked_num, set()).add(num)
-    for num, d_set in list(deps_map.items()):
-        for dep_num in d_set:
-            if dep_num != num:
-                blocks_map.setdefault(dep_num, set()).add(num)
-
-    def is_done(num: int) -> bool:
-        other = by_num.get(num)
+    def is_done(key: TicketKey) -> bool:
+        other = by_key.get(key)
         if other is None:
             return False
         return other.column == Column.DONE or other.state.upper() == "CLOSED"
 
-    wave_cache: dict[int, int] = {}
-    visiting: set[int] = set()
+    wave_cache: dict[TicketKey, int] = {}
+    visiting: set[TicketKey] = set()
 
-    def compute_wave(num: int) -> int:
-        if num in wave_cache:
-            return wave_cache[num]
-        if num in visiting:
+    def compute_wave(key: TicketKey) -> int:
+        if key in wave_cache:
+            return wave_cache[key]
+        if key in visiting:
             return 0
-        visiting.add(num)
-        unmet = [d for d in sorted(deps_map.get(num, set())) if not is_done(d)]
+        visiting.add(key)
+        unmet = [d for d in sorted(deps_map.get(key, set())) if not is_done(d)]
         if not unmet:
             w = 0
         else:
             w = 1 + max(compute_wave(d) for d in unmet)
-        visiting.remove(num)
-        wave_cache[num] = w
+        visiting.remove(key)
+        wave_cache[key] = w
         return w
 
+    def ref_from(source: Ticket, key: TicketKey) -> DepRef:
+        if key[:2] == source.repo_key():
+            return key[2]
+        if key[0] == "?":
+            return f"{key[1]}#{key[2]}"
+        other = by_key.get(key)
+        name = (other.repo_alias or other.repo_name) if other else f"{key[0]}/{key[1]}"
+        return f"{name}#{key[2]}"
+
     for t in tickets:
-        d_sorted = sorted(deps_map.get(t.number, set()))
-        b_sorted = sorted(blocks_map.get(t.number, set()))
-        t.depends_on = d_sorted
-        t.blocks = b_sorted
-        t.unmet_deps = [d for d in d_sorted if not is_done(d)]
-        t.wave = 0 if (t.column == Column.DONE or t.state.upper() == "CLOSED") else compute_wave(t.number)
+        key = ticket_key(t)
+        deps = deps_map.get(key, set())
+        t.depends_on = sort_dep_refs(ref_from(t, d) for d in deps)
+        t.blocks = sort_dep_refs(ref_from(t, b) for b in blocks_map.get(key, set()))
+        t.unmet_deps = sort_dep_refs(ref_from(t, d) for d in deps if not is_done(d))
+        t.wave = 0 if (t.column == Column.DONE or t.state.upper() == "CLOSED") else compute_wave(key)
 
 
 def validate_ready_gate(

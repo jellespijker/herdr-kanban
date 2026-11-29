@@ -200,7 +200,7 @@ def test_disk_ttl_cache_deduplicates_back_to_back_reads_and_honors_no_cache_and_
     assert gh.fetch_board_calls == 1
 
     # Verify cache file location matches board-<owner>-<project>.json
-    expected_cache_file = cache_dir / "board-acme-7.json"
+    expected_cache_file = cache_dir / "board-acme-7-v2.json"
     assert expected_cache_file.is_file()
 
     # 2. --no-cache forces a fresh GraphQL fetch
@@ -264,7 +264,7 @@ def test_disk_ttl_cache_invalidates_immediately_on_mutations(tmp_path: Any, monk
     engine = KanbanEngine(github=gh, herdr=FakeHerdr())  # type: ignore[arg-type]
     ctx = engine.resolve_context(repo)
 
-    cache_file = cache_dir / "board-acme-7.json"
+    cache_file = cache_dir / "board-acme-7-v2.json"
 
     # Populate cache
     engine.refresh_board(ctx)

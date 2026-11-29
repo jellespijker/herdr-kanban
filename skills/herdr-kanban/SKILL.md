@@ -84,6 +84,9 @@ herdr-kanban triage 42 \
   --depends-on 40 --blocks 45 \
   --ready
 ```
+On a board of several repositories, name another repository's ticket as `repo#12`; a bare number means a ticket of
+the same repository.
+
 *(When `[taxonomy.facets.*]` sets `required_for_ready = true` or `require_priority_for_ready = true`, `triage --ready` and `deposit --ready` validate that all required facets and priority are present before promoting to `Ready`. Tickets with unfinished `--depends-on` blockers cannot be claimed until upstream dependencies reach `Done`.)*
 
 Update your live claim status in place (edits your single claim comment—zero comment spam):

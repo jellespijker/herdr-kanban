@@ -63,6 +63,17 @@ function withAlpha(hexColor, alphaHex) {
   return c;
 }
 
+// A dependency ref is a number (same repository) or "repo#number".
+function depLabel(ref) {
+  return typeof ref === "number" ? `#${ref}` : String(ref);
+}
+
+// What to select for a ref written on `ticket`.
+function depTarget(ticket, ref) {
+  if (typeof ref !== "number") return String(ref);
+  return ticket.repo_alias ? `${ticket.repo_alias}#${ref}` : String(ref);
+}
+
 function truncStr(str, maxLen) {
   const s = String(str || "").trim();
   if (s.length <= maxLen) return s;
@@ -1326,12 +1337,11 @@ export default class KanbanBoard extends View {
     let foundRow = -1;
     for (let c = 0; c < COLUMNS.length; c++) {
       const list = byCol[COLUMNS[c].id] || [];
-      const r = list.findIndex(
-        (t) =>
-          t.cli_ref === clean ||
-          t.ref === clean ||
-          String(t.number) === clean ||
-          t.number === targetNum
+      // A qualified ref ("repo#12") means that repository's ticket, not any #12.
+      const r = list.findIndex((t) =>
+        /^[^#]+#\d+$/.test(clean)
+          ? t.cli_ref === clean || t.ref === clean
+          : t.cli_ref === clean || t.ref === clean || t.number === targetNum
       );
       if (r >= 0) {
         foundCol = c;
@@ -2956,7 +2966,7 @@ export default class KanbanBoard extends View {
                       .font_semibold()
                       .text_color(t.done || t.ansi2)
                       .child(
-                        `Unblocks #${blocks[0]}${
+                        `Unblocks ${depLabel(blocks[0])}${
                           blocks.length > 1 ? " +" + (blocks.length - 1) : ""
                         }`
                       )
@@ -3040,9 +3050,9 @@ export default class KanbanBoard extends View {
                       .hover((s) => s.bg(t.hover))
                       .on_click((ev, cx) => {
                         if (ev && ev.stop_propagation) ev.stop_propagation();
-                        this.selectTicketByRef(String(depNum), cx);
+                        this.selectTicketByRef(depTarget(ticket, depNum), cx);
                       })
-                      .child(`#${depNum}`)
+                      .child(depLabel(depNum))
                   )
                 )
             )
@@ -5000,13 +5010,13 @@ export default class KanbanBoard extends View {
       leftActions.push(
         btn(
           "act-jump-blocker",
-          `Locked by #${firstBlocker} — Jump to Blocker`,
+          `Locked by ${depLabel(firstBlocker)} — Jump to Blocker`,
           t,
           {
             small: true,
             dangerOutline: true,
             iconPath: "mods/herdr-kanban/lock.svg",
-            onClick: (_ev, cx) => this.selectTicketByRef(String(firstBlocker), cx),
+            onClick: (_ev, cx) => this.selectTicketByRef(depTarget(ticket, firstBlocker), cx),
           }
         )
       );
@@ -5355,7 +5365,7 @@ export default class KanbanBoard extends View {
                             .child(
                               `Blocked by ${Array.from(unmet)
                                 .slice(0, 3)
-                                .map((n) => "#" + n)
+                                .map(depLabel)
                                 .join(", ")}`
                             )
                         )
@@ -5689,7 +5699,7 @@ export default class KanbanBoard extends View {
                               },
                               ...deps.map((n) => {
                                 const isUnmet = unmet.has(n);
-                                const txt = `#${n}${isUnmet ? " (open)" : " ✓"}`;
+                                const txt = `${depLabel(n)}${isUnmet ? " (open)" : " ✓"}`;
                                 return {
                                   chars: txt.length,
                                   el: div()
@@ -5704,7 +5714,7 @@ export default class KanbanBoard extends View {
                                     .border_color(isUnmet ? t.blocked || t.ansi1 : t.border)
                                     .text_size(10)
                                     .text_color(isUnmet ? t.blocked || t.ansi1 : t.done || t.ansi2)
-                                    .on_click((_ev, cx) => this.selectTicketByRef(String(n), cx))
+                                    .on_click((_ev, cx) => this.selectTicketByRef(depTarget(ticket, n), cx))
                                     .child(txt),
                                 };
                               }),
@@ -5728,7 +5738,7 @@ export default class KanbanBoard extends View {
                                   .child("Blocks:"),
                               },
                               ...blocks.map((n) => {
-                                const txt = `#${n}`;
+                                const txt = depLabel(n);
                                 return {
                                   chars: txt.length,
                                   el: div()
@@ -5743,7 +5753,7 @@ export default class KanbanBoard extends View {
                                     .border_color(t.border)
                                     .text_size(10)
                                     .text_color(t.accent)
-                                    .on_click((_ev, cx) => this.selectTicketByRef(String(n), cx))
+                                    .on_click((_ev, cx) => this.selectTicketByRef(depTarget(ticket, n), cx))
                                     .child(txt),
                                 };
                               }),

@@ -17,7 +17,7 @@ from .engine import (
 )
 from .git_ops import GitError
 from .github import GitHubError, gh_binary, has_project_scope
-from .model import COLUMN_TITLES, Column, short_build_version, strip_meta
+from .model import COLUMN_TITLES, Column, format_dep_ref, short_build_version, strip_meta
 from .tui import BoardTUI
 
 EXIT_OK = 0
@@ -392,7 +392,7 @@ def cmd_board(args: argparse.Namespace, engine: KanbanEngine) -> int:
             if t.milestone:
                 tags.append(f"ms:{t.milestone}")
             if t.unmet_deps:
-                deps_s = ",".join(f"#{d}" for d in t.unmet_deps)
+                deps_s = ",".join(format_dep_ref(d) for d in t.unmet_deps)
                 tags.append(f"deps:{deps_s}")
             elif col == Column.READY and (t.depends_on or t.blocks):
                 tags.append(f"wave:{t.wave}")
@@ -451,7 +451,8 @@ def cmd_list(args: argparse.Namespace, engine: KanbanEngine) -> int:
             inferred = engine._infer_ticket_trains(ctx, t)
             wave_lbl = f"pending:{'/'.join(inferred)}" if inferred else f"wave:{t.wave}"
         else:
-            wave_lbl = f"deps:{','.join(f'#{d}' for d in t.unmet_deps)}" if t.unmet_deps else f"wave:{t.wave}"
+            unmet = ",".join(format_dep_ref(d) for d in t.unmet_deps)
+            wave_lbl = f"deps:{unmet}" if unmet else f"wave:{t.wave}"
         print(f"{ref_lbl:<14} [{t.column.value:<11}] {prio_lbl:<6} {wave_lbl:<26} {holder:<16} {t.title}")
     return EXIT_OK
 
@@ -516,10 +517,13 @@ def cmd_show(args: argparse.Namespace, engine: KanbanEngine) -> int:
         print(f"Labels: {', '.join(ticket.labels)}")
     if ticket.depends_on:
         unmet_set = set(ticket.unmet_deps)
-        dep_parts = [f"#{d} (OPEN)" if d in unmet_set else f"#{d} (done)" for d in ticket.depends_on]
+        dep_parts = [
+            f"{format_dep_ref(d)} ({'OPEN' if d in unmet_set else 'done'})"
+            for d in ticket.depends_on
+        ]
         print(f"Depends on: {', '.join(dep_parts)}  [wave {ticket.wave}]")
     if ticket.blocks:
-        print(f"Blocks: {', '.join(f'#{b}' for b in ticket.blocks)}")
+        print(f"Blocks: {', '.join(format_dep_ref(b) for b in ticket.blocks)}")
     if ticket.claim and ticket.claim.state in ("active", "review_ready"):
         stale_lbl = " (STALE)" if ticket.stale else ""
         print(
@@ -689,7 +693,7 @@ def cmd_triage(args: argparse.Namespace, engine: KanbanEngine) -> int:
     if ticket.labels:
         details.append(f"labels=[{', '.join(ticket.labels)}]")
     if ticket.depends_on:
-        details.append(f"depends_on=[{', '.join(f'#{d}' for d in ticket.depends_on)}]")
+        details.append(f"depends_on=[{', '.join(format_dep_ref(d) for d in ticket.depends_on)}]")
     print(f"Triaged {ticket.ref(ctx.is_multi_repo)}: {', '.join(details)}")
     return EXIT_OK
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Dependencies on multi-repository boards (`model.py`, `engine.py`)**: tickets that share an issue number in
+  different repositories no longer share their dependencies. A dependency in another repository is now kept and shown
+  as `repo#12` (before, the repository was dropped). A bare number means the ticket's own repository, or, as earlier
+  versions wrote it, the only ticket on the board with that number. The board cache has new file names, so that an
+  older version installed beside this one doesn't read the new refs.
+
 ## 0.5.0 (2026-11-20)
 
 - **Configurable Release-Train Build Badges on `Done` Cards (`config.py`, `model.py`, `github.py`, `renderCard`, `renderInspector`)**:

@@ -323,10 +323,23 @@ def _safe_cache_token(value: str) -> str:
     return safe or "default"
 
 
-def _cache_path(slug: str, project_number: int, *, project_owner: str = "") -> Path:
+# Part of every board cache file's name, changed when cached tickets change in a way an older version
+# can't read: versions installed side by side share this folder. 2: dependency refs such as "repo#12".
+_CACHE_FORMAT = "-v2"
+
+
+def _cache_path(
+    slug: str,
+    project_number: int,
+    *,
+    project_owner: str = "",
+    cache_format: str = _CACHE_FORMAT,
+) -> Path:
     if project_owner.strip():
-        return board_cache_dir() / f"board-{_safe_cache_token(project_owner)}-{project_number}.json"
-    return board_cache_dir() / f"{slug}-p{project_number}.json"
+        name = f"board-{_safe_cache_token(project_owner)}-{project_number}"
+    else:
+        name = f"{slug}-p{project_number}"
+    return board_cache_dir() / f"{name}{cache_format}.json"
 
 
 def save_board_cache(
@@ -373,9 +386,13 @@ def load_board_cache_with_schema(
 
 
 def invalidate_board_cache(slug: str, project_number: int, *, project_owner: str = "") -> None:
-    paths = [_cache_path(slug, project_number, project_owner=project_owner)]
-    if project_owner:
-        paths.append(_cache_path(slug, project_number))
+    # Older versions' files too: the board they hold is out of date as well.
+    owners = [project_owner, ""] if project_owner else [""]
+    paths = [
+        _cache_path(slug, project_number, project_owner=owner, cache_format=cache_format)
+        for owner in owners
+        for cache_format in (_CACHE_FORMAT, "")
+    ]
     for path in paths:
         try:
             if path.exists():

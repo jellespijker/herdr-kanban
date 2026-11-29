@@ -18,7 +18,7 @@ from .engine import (
     KanbanError,
     RepoContext,
 )
-from .model import Column, Ticket, short_build_version, strip_meta
+from .model import Column, Ticket, format_dep_ref, short_build_version, strip_meta
 
 UI_GROUPS: tuple[tuple[str, tuple[Column, ...]], ...] = (
     ("Triage", (Column.TRIAGE,)),
@@ -409,7 +409,7 @@ class BoardTUI:
         if ticket.target_repo and ticket.target_repo != ticket.repo_alias:
             badges.append(terminal.cyan(f"[{ticket.target_repo}]"))
         if ticket.unmet_deps:
-            deps_str = ",".join(f"#{d}" for d in ticket.unmet_deps[:2])
+            deps_str = ",".join(format_dep_ref(d) for d in ticket.unmet_deps[:2])
             badges.append(terminal.red(f"⏳{deps_str}"))
         if skey in self.local_claims:
             lc = self.local_claims[skey]
@@ -508,12 +508,12 @@ class BoardTUI:
         if ticket.depends_on:
             unmet_set = set(ticket.unmet_deps)
             dep_str = ", ".join(
-                terminal.red(f"#{d}") if d in unmet_set else terminal.green(f"#{d}")
+                (terminal.red if d in unmet_set else terminal.green)(format_dep_ref(d))
                 for d in ticket.depends_on
             )
             meta_parts.append(f"Deps: {dep_str} (wave {ticket.wave})")
         if ticket.blocks:
-            meta_parts.append("Blocks: " + ", ".join(f"#{b}" for b in ticket.blocks))
+            meta_parts.append("Blocks: " + ", ".join(format_dep_ref(b) for b in ticket.blocks))
         if ticket.claim and ticket.claim.state in ("active", "review_ready"):
             holder = f"@{ticket.claim.owner} ({ticket.claim.agent_kind})"
             if skey in self.local_claims and self.local_claims[skey].pane_id:

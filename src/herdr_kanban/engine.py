@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -22,12 +22,16 @@ from .model import (
     ClaimMeta,
     Column,
     DepositMeta,
+    DepRef,
     FileOverlap,
     InboxItem,
     RelayMeta,
     Ticket,
+    TicketKey,
     decode_meta,
+    dependency_edges,
     detect_dependency_cycle,
+    format_dep_ref,
     is_lease_expired,
     lease_until_iso,
     parse_body_dependencies,
@@ -38,14 +42,21 @@ from .model import (
     render_claim_comment,
     render_deposit_body,
     render_relay_comment,
+    resolve_dep_ref,
     resolve_winning_claim,
     short_build_version,
+    sort_dep_refs,
     strip_meta,
+    ticket_key,
     utc_now_iso,
     validate_ready_gate,
 )
 
 TicketRefInput = int | str
+
+
+def _cached_dep_refs(raw: list[Any] | None) -> list[DepRef]:
+    return [x if isinstance(x, str) and "#" in x else int(x) for x in (raw or [])]
 
 
 class KanbanError(RuntimeError):
@@ -1722,7 +1733,7 @@ class KanbanEngine:
             raise KanbanError(f"Issue {disp} is not on GitHub Project #{ctx.board.project_number}")
 
         if ticket.unmet_deps and not force:
-            blockers = ", ".join(f"#{n}" for n in ticket.unmet_deps)
+            blockers = ", ".join(format_dep_ref(r) for r in ticket.unmet_deps)
             raise KanbanError(
                 f"Issue {disp} is blocked by unfinished dependency ticket(s): {blockers}. "
                 f"Complete {blockers} first (or pass `--force` to override)."
@@ -2066,22 +2077,43 @@ class KanbanEngine:
                 return ctx.repos[tag]
         return issue_entry
 
-    def _parse_dep_numbers(self, refs: list[TicketRefInput] | None) -> list[int]:
-        if not refs:
-            return []
-        nums: set[int] = set()
-        for r in refs:
+    def _parse_dep_refs(
+        self,
+        ctx: RepoContext,
+        refs: list[TicketRefInput] | None,
+        own: config.RepoEntry,
+    ) -> list[DepRef]:
+        """Refs as written on a ticket of `own`: its repository's as numbers, others qualified."""
+        parsed: set[DepRef] = set()
+        for r in refs or []:
             if isinstance(r, int):
                 if r >= 1:
-                    nums.add(r)
-            else:
-                for part in str(r).split(","):
-                    tok = part.strip()
-                    if not tok:
-                        continue
-                    _, n = parse_ticket_ref(tok)
-                    nums.add(n)
-        return sorted(nums)
+                    parsed.add(r)
+                continue
+            for part in str(r).split(","):
+                tok = part.strip()
+                if not tok:
+                    continue
+                try:
+                    selector, number = parse_ticket_ref(tok)
+                except ValueError as exc:
+                    raise KanbanError(str(exc)) from exc
+                parsed.add(self._own_dep_ref(ctx, selector, number, own))
+        return sort_dep_refs(parsed)
+
+    def _own_dep_ref(
+        self,
+        ctx: RepoContext,
+        selector: str | None,
+        number: int,
+        own: config.RepoEntry,
+    ) -> DepRef:
+        if selector is None:
+            return number
+        entry = self.resolve_repo_entry(ctx, selector)
+        if (entry.owner.lower(), entry.repo.lower()) == (own.owner.lower(), own.repo.lower()):
+            return number
+        return f"{entry.alias}#{number}"
 
     def deposit_issue(
         self,
@@ -2120,11 +2152,11 @@ class KanbanEngine:
                     )
                     parent_repo = p_entry.alias
 
-        dep_nums = self._parse_dep_numbers(depends_on)
-        block_nums = self._parse_dep_numbers(blocks)
+        dep_refs = self._parse_dep_refs(ctx, depends_on, issue_entry)
+        block_refs = self._parse_dep_refs(ctx, blocks, issue_entry)
         body_deps, body_blocks = parse_body_dependencies(body, None)
-        all_deps = sorted(set(dep_nums) | set(body_deps))
-        all_blocks = sorted(set(block_nums) | set(body_blocks))
+        all_deps = sort_dep_refs([*dep_refs, *body_deps])
+        all_blocks = sort_dep_refs([*block_refs, *body_blocks])
 
         norm_labels = self.normalize_labels(ctx, labels)
         if ctx.board.label_filter and ctx.board.label_filter not in norm_labels:
@@ -2241,6 +2273,43 @@ class KanbanEngine:
             deposit=deposit,
         )
 
+    @staticmethod
+    def _next_dep_refs(
+        tickets: list[Ticket],
+        ticket: Ticket,
+        current: list[DepRef],
+        add: set[DepRef],
+        remove: set[DepRef],
+    ) -> list[DepRef]:
+        """A ticket's refs after an edit, compared by the ticket each one means."""
+        by_number: dict[int, list[Ticket]] = {}
+        for t in tickets:
+            by_number.setdefault(t.number, []).append(t)
+
+        def meant(ref: DepRef) -> TicketKey:
+            return resolve_dep_ref(ref, ticket, by_number)
+
+        dropped = {meant(r) for r in remove} | {ticket_key(ticket)}
+        kept = {meant(r): r for r in [*current, *sort_dep_refs(add)]}
+        return sort_dep_refs(r for key, r in kept.items() if key not in dropped)
+
+    def _reject_dependency_cycle(
+        self,
+        tickets: list[Ticket],
+        ticket: Ticket,
+        next_deps: list[DepRef],
+        next_blocks: list[DepRef],
+    ) -> None:
+        deposit = DepositMeta(deposited_by="", branch="", depends_on=next_deps, blocks=next_blocks)
+        edited = replace(ticket, body="", deposit=deposit)
+        others = [t for t in tickets if ticket_key(t) != ticket_key(ticket)]
+        cycle = detect_dependency_cycle(dependency_edges([*others, edited]))
+        if cycle is None:
+            return
+        names = {ticket_key(t): t.ref(multi_repo=bool(t.repo_alias)) for t in tickets}
+        path = " -> ".join(names.get(k, f"#{k[2]}") for k in cycle)
+        raise KanbanError(f"Dependency cycle detected: {path}")
+
     def triage_ticket(
         self,
         ctx: RepoContext,
@@ -2274,24 +2343,17 @@ class KanbanEngine:
         effective_priority = priority.strip() if priority is not None else ticket.priority
         effective_col = column if column is not None else ticket.column
 
-        add_deps = set(self._parse_dep_numbers(add_depends_on))
-        rm_deps = set(self._parse_dep_numbers(rm_depends_on))
-        add_blks = set(self._parse_dep_numbers(add_blocks))
-        rm_blks = set(self._parse_dep_numbers(rm_blocks))
+        add_deps = set(self._parse_dep_refs(ctx, add_depends_on, entry))
+        rm_deps = set(self._parse_dep_refs(ctx, rm_depends_on, entry))
+        add_blks = set(self._parse_dep_refs(ctx, add_blocks, entry))
+        rm_blks = set(self._parse_dep_refs(ctx, rm_blocks, entry))
 
         cur_deps, cur_blks = parse_body_dependencies(ticket.body, ticket.deposit)
-        next_deps = sorted((set(cur_deps) | add_deps) - rm_deps - {issue_number})
-        next_blks = sorted((set(cur_blks) | add_blks) - rm_blks - {issue_number})
+        next_deps = self._next_dep_refs(tickets, ticket, cur_deps, add_deps, rm_deps)
+        next_blks = self._next_dep_refs(tickets, ticket, cur_blks, add_blks, rm_blks)
 
         if add_deps or add_blks:
-            edges: dict[int, set[int]] = {t.number: set(t.depends_on) for t in tickets}
-            edges[issue_number] = set(next_deps)
-            for b_num in next_blks:
-                edges.setdefault(b_num, set()).add(issue_number)
-            cycle = detect_dependency_cycle(edges)
-            if cycle is not None:
-                cyc_str = " -> ".join(f"#{n}" for n in cycle)
-                raise KanbanError(f"Dependency cycle detected: {cyc_str}")
+            self._reject_dependency_cycle(tickets, ticket, next_deps, next_blks)
 
         if effective_col == Column.READY and not force:
             gate_errors = validate_ready_gate(
@@ -2629,10 +2691,12 @@ class KanbanEngine:
             ticket.column = Column.DONE
             ticket.state = "CLOSED"
         populate_dependency_waves(tickets)
+        edges = dependency_edges(tickets)
+        landed = ticket_key(ticket) if ticket else None
         for other in tickets:
-            if other.number == issue_number or other.column == Column.DONE or other.state.upper() == "CLOSED":
+            if ticket_key(other) == landed or other.column == Column.DONE or other.state.upper() == "CLOSED":
                 continue
-            if issue_number in other.depends_on and not other.unmet_deps:
+            if landed in edges.get(ticket_key(other), set()) and not other.unmet_deps:
                 unblocked_nums.append(other.number)
                 if other.column == Column.BLOCKED and other.project_item_id:
                     self.github.set_item_column(
@@ -3027,9 +3091,9 @@ class KanbanEngine:
                 for k, v in (raw.get("release_builds") or {}).items()
                 if str(k) and str(v)
             },
-            depends_on=[int(x) for x in (raw.get("depends_on") or [])],
-            blocks=[int(x) for x in (raw.get("blocks") or [])],
-            unmet_deps=[int(x) for x in (raw.get("unmet_deps") or [])],
+            depends_on=_cached_dep_refs(raw.get("depends_on")),
+            blocks=_cached_dep_refs(raw.get("blocks")),
+            unmet_deps=_cached_dep_refs(raw.get("unmet_deps")),
             wave=int(raw.get("wave") or 0),
             column=col,
             status_name=str(raw.get("status_name") or ""),
