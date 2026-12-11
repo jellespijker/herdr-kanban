@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-import fcntl
+import ctypes
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
 import os
 import subprocess
 import sys
@@ -20,6 +24,33 @@ def lock_path() -> Path:
     return state.state_dir() / f"daemon-{state.herdr_session_key()}.lock"
 
 
+def _pid_alive(pid: int) -> bool:
+    if os.name == "nt":
+        kernel32 = ctypes.windll.kernel32
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            # ERROR_ACCESS_DENIED (5) means the process exists under another privilege level.
+            return ctypes.get_last_error() == 5 or kernel32.GetLastError() == 5
+        try:
+            exit_code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == STILL_ACTIVE
+            return False
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def running() -> bool:
     try:
         pid = int(lock_path().read_text(encoding="utf-8").strip() or "0")
@@ -27,12 +58,8 @@ def running() -> bool:
         return False
     if pid <= 0:
         return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
+    if not _pid_alive(pid):
         return False
-    except PermissionError:
-        return True
     cmdline = Path(f"/proc/{pid}/cmdline")
     if cmdline.exists():
         try:
@@ -63,7 +90,13 @@ def ensure() -> bool:
 def run() -> int:
     handle = open(lock_path(), "a+", encoding="utf-8")  # noqa: SIM115 - held open as flock lifetime
     try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if fcntl is not None:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        elif os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
     except OSError:
         return 0
     handle.seek(0)

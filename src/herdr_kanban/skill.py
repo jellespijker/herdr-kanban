@@ -162,6 +162,56 @@ def targets(home: Path | None = None) -> dict[str, tuple[Path, str]]:
     }
 
 
+def _is_windows_junction(path: Path) -> bool:
+    if os.name != "nt":
+        return False
+    isjunction = getattr(os.path, "isjunction", None)
+    if callable(isjunction):
+        return bool(isjunction(path))
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & 0x400) and not path.is_symlink()
+
+
+def _is_managed_link(path: Path) -> bool:
+    return path.is_symlink() or _is_windows_junction(path)
+
+
+def _remove_target(dest: Path) -> None:
+    if _is_windows_junction(dest):
+        dest.rmdir()
+    elif dest.is_symlink() or dest.is_file():
+        dest.unlink()
+    elif dest.is_dir():
+        shutil.rmtree(dest)
+
+
+def _link_or_copy(dest: Path, source: Path) -> str:
+    """Create a symlink to *source*, falling back to a Windows junction or copy on WinError 1314."""
+    try:
+        dest.symlink_to(source, target_is_directory=source.is_dir())
+        return "linked"
+    except OSError as exc:
+        if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+            raise
+    if source.is_dir():
+        res = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(dest), str(source)],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        if res.returncode == 0:
+            return "junctioned"
+        shutil.copytree(source, dest)
+        return "copied"
+    shutil.copy2(source, dest)
+    return "copied"
+
+
 def _source_for(name: str) -> Path:
     return CLI_SRC if name == "cli" else SKILL_SRC
 
@@ -170,7 +220,7 @@ def status(home: Path | None = None) -> list[tuple[str, Path, str, str]]:
     rows: list[tuple[str, Path, str, str]] = []
     for name, (dest, readers) in targets(home).items():
         source = _source_for(name)
-        if dest.is_symlink():
+        if _is_managed_link(dest):
             raw_link = os.readlink(dest)
             resolved = (dest.parent / raw_link).resolve()
             if resolved == source.resolve():
@@ -209,15 +259,15 @@ def install(
         source = _source_for(name)
         if uninstall:
             if state in ("installed", "outdated"):
-                dest.unlink()
+                _remove_target(dest)
                 report.append(f"removed  {dest}")
             else:
                 report.append(f"skipped  {dest} ({state})")
             continue
         if refresh_only:
             if state == "outdated":
-                dest.unlink()
-                dest.symlink_to(source)
+                _remove_target(dest)
+                _link_or_copy(dest, source)
                 report.append(f"relinked {dest}  ({readers})")
             continue
         if name == "agy" and not dest.parent.parent.is_dir() and names is None:
@@ -226,13 +276,13 @@ def install(
         if state == "installed":
             report.append(f"ok       {dest}  ({readers})")
         elif state == "outdated":
-            dest.unlink()
-            dest.symlink_to(source)
+            _remove_target(dest)
+            _link_or_copy(dest, source)
             report.append(f"relinked {dest}  ({readers})")
         elif state == "missing":
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.symlink_to(source)
-            report.append(f"linked   {dest}  ({readers})")
+            verb = _link_or_copy(dest, source)
+            report.append(f"{verb:<8} {dest}  ({readers})")
         else:
             report.append(f"skipped  {dest}: exists and is not managed by herdr-kanban ({state})")
 

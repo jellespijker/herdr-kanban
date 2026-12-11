@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -25,6 +26,44 @@ def _is_lfs_smudge_error(message: str) -> bool:
     return "smudge filter lfs failed" in lowered or "git-lfs filter-process" in lowered
 
 
+def _is_windows_junction(path: Path) -> bool:
+    if os.name != "nt":
+        return False
+    isjunction = getattr(os.path, "isjunction", None)
+    if callable(isjunction):
+        return bool(isjunction(path))
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & 0x400) and not path.is_symlink()
+
+
+def _unlink_dir_link(path: Path) -> None:
+    """Remove a symlink or Windows directory junction without touching its target."""
+    if _is_windows_junction(path):
+        path.rmdir()
+    else:
+        path.unlink()
+
+
+def _link_directory(dest: Path, target: Path) -> None:
+    """Create a directory symlink, falling back to a Windows junction on WinError 1314."""
+    try:
+        dest.symlink_to(target, target_is_directory=True)
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(dest), str(target)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            return
+        raise
+
+
 
 class GitError(RuntimeError):
     """Raised when a required git operation fails."""
@@ -46,6 +85,8 @@ def default_runner(args: list[str], cwd: Path | None = None) -> subprocess.Compl
         cwd=str(cwd) if cwd else None,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
     )
 
@@ -194,28 +235,28 @@ class GitClient:
         linked: list[str] = []
         for alias, target in sorted(valid.items()):
             dest = sib_dir / alias
-            if dest.is_symlink():
+            if dest.is_symlink() or _is_windows_junction(dest):
                 if dest.resolve() == target:
                     linked.append(alias)
                     continue
-                dest.unlink()
+                _unlink_dir_link(dest)
             elif dest.exists():
                 continue
-            dest.symlink_to(target, target_is_directory=True)
+            _link_directory(dest, target)
             linked.append(alias)
         return linked
 
     def unlink_sibling_repos(self, worktree_path: Path) -> None:
-        """Remove `.siblings` symlinks inside a worktree without touching target directories."""
+        """Remove `.siblings` symlinks or Windows junctions inside a worktree without touching target directories."""
         sib_dir = worktree_path / ".siblings"
-        if sib_dir.is_symlink():
-            sib_dir.unlink()
+        if sib_dir.is_symlink() or _is_windows_junction(sib_dir):
+            _unlink_dir_link(sib_dir)
             return
         if not sib_dir.is_dir():
             return
         for child in sib_dir.iterdir():
-            if child.is_symlink():
-                child.unlink()
+            if child.is_symlink() or _is_windows_junction(child):
+                _unlink_dir_link(child)
         try:
             sib_dir.rmdir()
         except OSError:
